@@ -55,6 +55,14 @@ cargo run -- run examples/fib.apc
 
 The `--` separates Cargo's arguments from Aprico's. You can also install the binary with `cargo install --path .` and then run `aprico run examples/fizzbuzz.apc` directly.
 
+To keep the generated C, add `--emit-c`. It is saved next to the source, replacing an earlier file of that name, and the path is printed before the program runs:
+
+```text
+aprico run --emit-c examples/seven.apc
+```
+
+This writes `examples/seven.c`.
+
 To build a native binary without running it:
 
 ```text

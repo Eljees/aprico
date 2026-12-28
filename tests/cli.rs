@@ -234,6 +234,50 @@ fn build_creates_a_runnable_binary() {
 }
 
 #[test]
+fn run_emit_c_saves_the_generated_c() {
+    let dir = TempDir::new("emit-c");
+    let source = dir.write("seven.apc", "fn main() {\n    print(7);\n}\n");
+    let c_path = dir.path.join("seven.c");
+
+    assert!(run_file(&source).status.success());
+    assert!(!c_path.exists(), "plain `run` left {}", c_path.display());
+
+    let output = aprico()
+        .arg("run")
+        .arg("--emit-c")
+        .arg(&source)
+        .output()
+        .expect("start aprico run --emit-c");
+    assert!(
+        output.status.success(),
+        "run --emit-c failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    let (saved, program) = stdout.split_once('\n').expect("a path line");
+    assert_eq!(program, "7\n");
+    let printed = Path::new(saved.strip_prefix("saved ").expect("a saved path"));
+    assert_eq!(printed, c_path);
+    let c_source = fs::read_to_string(printed).expect("read the generated C");
+    assert!(c_source.contains("int main("), "not C:\n{c_source}");
+}
+
+#[test]
+fn run_emit_c_does_not_overwrite_the_source() {
+    let dir = TempDir::new("emit-c-source");
+    let program = "fn main() {\n    print(7);\n}\n";
+    let source = dir.write("seven.c", program);
+    let output = aprico()
+        .arg("run")
+        .arg("--emit-c")
+        .arg(&source)
+        .output()
+        .expect("start aprico run --emit-c");
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&source).expect("read source"), program);
+}
+
+#[test]
 fn version_and_bad_usage_are_handled() {
     let output = aprico().arg("--version").output().expect("start aprico");
     assert!(output.status.success());
