@@ -1,0 +1,8 @@
+[package]
+name = "aprico"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A small compiled language that turns Aprico source into C and then a native program."
+
+[dependencies]

@@ -1,0 +1,16 @@
+fn main() {
+    let base: i32 = 10;
+    var count = 0;
+    var running: bool = true;
+    while running {
+        count = count + base % 7;
+        if count >= 12 {
+            running = false;
+        }
+    }
+    print(base - count * 2);
+    print(running);
+    print(!running);
+    print(count == 12);
+    print(count != 12);
+}

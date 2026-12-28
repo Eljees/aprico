@@ -1,0 +1,618 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "aprico-test-{}-{label}-{count}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("create test temp directory");
+        Self { path }
+    }
+
+    fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.path.join(name);
+        fs::write(&path, contents).expect("write test source");
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn aprico() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_aprico"))
+}
+
+fn examples_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
+}
+
+fn normalize(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+fn run_file(path: &Path) -> Output {
+    aprico()
+        .arg("run")
+        .arg(path)
+        .output()
+        .expect("start aprico")
+}
+
+#[test]
+fn examples_match_expected_output() {
+    let mut names: Vec<String> = fs::read_dir(examples_dir())
+        .expect("read examples directory")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("apc") {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty(), "examples directory has no .apc files");
+
+    for name in names {
+        let source = examples_dir().join(format!("{name}.apc"));
+        let output = run_file(&source);
+        let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "example `{name}` failed:\n{stderr}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "example `{name}` wrote to stderr:\n{stderr}"
+        );
+        let expected_path = examples_dir().join(format!("{name}.out"));
+        let expected = fs::read_to_string(&expected_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", expected_path.display()));
+        let actual = normalize(&String::from_utf8_lossy(&output.stdout));
+        assert_eq!(actual, normalize(&expected), "example `{name}` output");
+    }
+}
+
+#[test]
+fn extra_language_features_run_correctly() {
+    let dir = TempDir::new("features");
+    let source = r#"// Comments run to the end of the line.
+fn main() {
+    print(-2147483648);
+    print(sign(-5));
+    print(sign(0));
+    print(sign(9));
+    print(true == (1 < 2));
+    print(true != false);
+    var n = 10;
+    print(descending(n));
+    let tmp = 5;
+    print(tmp);
+    print(tmp_1(tmp));
+    while (never()) {
+        print("unreachable");
+    }
+    print(print_i32() + print_bool());
+    print(add(20, 22));
+    print("quote: \" slash: \\ newline:\nnext");
+}
+
+fn sign(n: i32) -> i32 {
+    if n < 0 {
+        return -1;
+    } else if n == 0 {
+        return 0;
+    } else {
+        return 1;
+    }
+}
+
+fn descending(n: i32) -> i32 {
+    var total = 0;
+    while n > 0 {
+        total = total + n;
+        n = n - 1;
+    }
+    return total;
+}
+
+fn never() -> bool {
+    print("condition");
+    return false;
+}
+
+fn print_i32() -> i32 {
+    return 7;
+}
+
+fn print_bool() -> i32 {
+    return 8;
+}
+
+fn add(int: i32, static: i32) -> i32 {
+    return int + static;
+}
+
+fn tmp_1(x: i32) -> i32 {
+    return x + 100;
+}
+"#;
+    let path = dir.write("features.apc", source);
+    let output = run_file(&path);
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "compilation failed:\n{stderr}");
+    let expected = "-2147483648\n-1\n0\n1\ntrue\ntrue\n55\n5\n105\ncondition\n15\n42\nquote: \" slash: \\ newline:\nnext\n";
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        expected
+    );
+}
+
+#[test]
+fn fizzbuzz_also_works_directly_inside_main() {
+    let dir = TempDir::new("inline-fizzbuzz");
+    let source = r#"fn main() {
+    var i: i32 = 1;
+    while i <= 100 {
+        if i % 15 == 0 {
+            print("FizzBuzz");
+        } else if i % 3 == 0 {
+            print("Fizz");
+        } else if i % 5 == 0 {
+            print("Buzz");
+        } else {
+            print(i);
+        }
+        i = i + 1;
+    }
+}
+"#;
+    let path = dir.write("inline_fizzbuzz.apc", source);
+    let output = run_file(&path);
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "compilation failed:\n{stderr}");
+    let expected =
+        fs::read_to_string(examples_dir().join("fizzbuzz.out")).expect("read fizzbuzz.out");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        normalize(&expected)
+    );
+}
+
+#[test]
+fn build_creates_a_runnable_binary() {
+    let dir = TempDir::new("build");
+    let source = examples_dir().join("seven.apc");
+    let output = aprico()
+        .arg("build")
+        .arg(&source)
+        .current_dir(&dir.path)
+        .output()
+        .expect("start aprico build");
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "build failed:\n{stderr}");
+    assert!(stderr.is_empty(), "build wrote to stderr:\n{stderr}");
+
+    let exe = dir.path.join(format!("seven{}", env::consts::EXE_SUFFIX));
+    assert!(exe.is_file(), "expected binary at {}", exe.display());
+    let run = Command::new(&exe).output().expect("run built binary");
+    assert!(run.status.success());
+    assert_eq!(normalize(&String::from_utf8_lossy(&run.stdout)), "7\n");
+
+    let custom = dir.path.join(format!("custom{}", env::consts::EXE_SUFFIX));
+    let output = aprico()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&custom)
+        .output()
+        .expect("start aprico build -o");
+    assert!(
+        output.status.success(),
+        "build -o failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(custom.is_file());
+}
+
+#[test]
+fn version_and_bad_usage_are_handled() {
+    let output = aprico().arg("--version").output().expect("start aprico");
+    assert!(output.status.success());
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        format!("aprico {}\n", env!("CARGO_PKG_VERSION"))
+    );
+
+    let output = aprico().arg("unknown").output().expect("start aprico");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unknown command"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+}
+
+#[test]
+fn missing_semicolon_shows_location_and_line() {
+    let dir = TempDir::new("semicolon");
+    let path = dir.write("bad.apc", "fn main() {\n    let x = 1\n}\n");
+    let output = run_file(&path);
+    assert!(!output.status.success());
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    for needle in [
+        "error: expected `;`, found `}`",
+        "bad.apc:3:1",
+        "3 | }",
+        "  | ^",
+    ] {
+        assert!(stderr.contains(needle), "missing {needle:?} in:\n{stderr}");
+    }
+}
+
+#[test]
+fn assignment_to_let_is_rejected() {
+    let dir = TempDir::new("let");
+    let path = dir.write("bad.apc", "fn main() {\n    let x = 1;\n    x = 2;\n}\n");
+    let output = run_file(&path);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    for needle in [
+        "error: cannot assign to `let` binding `x`",
+        "bad.apc:3:5",
+        "3 |     x = 2;",
+        "  |     ^",
+    ] {
+        assert!(stderr.contains(needle), "missing {needle:?} in:\n{stderr}");
+    }
+}
+
+#[test]
+fn frontend_rejects_invalid_programs_with_actionable_errors() {
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "misspelled name",
+            r#"fn main() {
+    print(score);
+}
+"#,
+            &[
+                "error: unknown name `score`",
+                "bad.apc:2:11",
+                "2 |     print(score);",
+                "  |           ^^^^^",
+            ],
+        ),
+        (
+            "initializer type mismatch",
+            r#"fn main() {
+    let x: i32 = true;
+}
+"#,
+            &[
+                "error: type mismatch: expected `i32`, found `bool`",
+                "bad.apc:2:18",
+            ],
+        ),
+        (
+            "assignment type mismatch",
+            r#"fn main() {
+    var x = 1;
+    x = false;
+}
+"#,
+            &[
+                "error: cannot assign `bool` to `x` of type `i32`",
+                "bad.apc:3:9",
+            ],
+        ),
+        (
+            "non-bool if condition",
+            r#"fn main() {
+    if 1 {
+        print(1);
+    }
+}
+"#,
+            &[
+                "error: `if` condition must be `bool`, found `i32`",
+                "bad.apc:2:8",
+            ],
+        ),
+        (
+            "non-bool while condition",
+            r#"fn main() {
+    while 1 {
+    }
+}
+"#,
+            &[
+                "error: `while` condition must be `bool`, found `i32`",
+                "bad.apc:2:11",
+            ],
+        ),
+        (
+            "unknown function",
+            r#"fn main() {
+    helper();
+}
+"#,
+            &["error: unknown function `helper`", "bad.apc:2:5"],
+        ),
+        (
+            "wrong argument count",
+            r#"fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+fn main() {
+    print(add(1));
+}
+"#,
+            &["error: function `add` expects 2 arguments, found 1"],
+        ),
+        (
+            "wrong argument type",
+            r#"fn add(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+fn main() {
+    print(add(1, false));
+}
+"#,
+            &[
+                "error: argument 2 to `add` has type `bool`, expected `i32`",
+                "bad.apc:5:18",
+            ],
+        ),
+        (
+            "missing return path",
+            r#"fn f(n: i32) -> i32 {
+    if n > 0 {
+        return n;
+    }
+}
+fn main() {
+    print(f(1));
+}
+"#,
+            &["error: function `f` must return a value of type `i32` on every path"],
+        ),
+        (
+            "missing return value",
+            r#"fn f() -> i32 {
+    return;
+}
+fn main() {
+    print(f());
+}
+"#,
+            &["error: expected a value of type `i32` after `return`"],
+        ),
+        (
+            "value returned from void function",
+            r#"fn f() {
+    return 1;
+}
+fn main() {
+    f();
+}
+"#,
+            &["error: cannot return a value from `f`, which has no return type"],
+        ),
+        (
+            "void call used as value",
+            r#"fn f() {
+}
+fn main() {
+    print(f());
+}
+"#,
+            &["error: function `f` does not return a value"],
+        ),
+        (
+            "text literal outside print",
+            r#"fn main() {
+    let message = "hello";
+}
+"#,
+            &[
+                "error: text literals are only allowed inside `print(...)`",
+                "bad.apc:2:19",
+                "  |                   ^^^^^^^",
+            ],
+        ),
+        (
+            "unknown escape sequence",
+            r#"fn main() {
+    print("bad \q");
+}
+"#,
+            &["error: unknown escape sequence `\\q`", "bad.apc:2:16"],
+        ),
+        (
+            "unterminated string",
+            r#"fn main() {
+    print("oops);
+}
+"#,
+            &["error: unterminated string literal", "bad.apc:2:11"],
+        ),
+        (
+            "unexpected character",
+            "fn main() {\n    @\n}\n",
+            &["error: unexpected character `@`", "bad.apc:2:5"],
+        ),
+        (
+            "duplicate local",
+            r#"fn main() {
+    let x = 1;
+    let x = 2;
+}
+"#,
+            &["error: `x` is already defined in this scope", "bad.apc:3:9"],
+        ),
+        (
+            "unknown assignment target",
+            r#"fn main() {
+    x = 1;
+}
+"#,
+            &["error: unknown name `x`", "bad.apc:2:5"],
+        ),
+        (
+            "non-call expression statement",
+            r#"fn main() {
+    1 + 2;
+}
+"#,
+            &[
+                "error: only function calls can be used as statements",
+                "bad.apc:2:5",
+            ],
+        ),
+        (
+            "operator type error",
+            r#"fn main() {
+    print(1 + true);
+}
+"#,
+            &[
+                "error: operator `+` expects `i32` operands, found `bool`",
+                "bad.apc:2:15",
+            ],
+        ),
+        (
+            "comparison type mismatch",
+            r#"fn main() {
+    print(1 == true);
+}
+"#,
+            &["error: cannot compare `i32` and `bool` with `==`"],
+        ),
+        (
+            "ordering booleans",
+            r#"fn main() {
+    print(true < false);
+}
+"#,
+            &["error: operator `<` expects `i32` operands, found `bool`"],
+        ),
+    ];
+
+    for (name, source, needles) in cases {
+        let dir = TempDir::new("frontend");
+        let path = dir.write("bad.apc", source);
+        let output = run_file(&path);
+        assert!(
+            !output.status.success(),
+            "case `{name}` unexpectedly succeeded"
+        );
+        assert!(output.stdout.is_empty(), "case `{name}` wrote to stdout");
+        let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            !stderr.contains("panicked"),
+            "case `{name}` panicked:\n{stderr}"
+        );
+        for needle in *needles {
+            assert!(
+                stderr.contains(needle),
+                "case `{name}`: missing {needle:?} in:\n{stderr}"
+            );
+        }
+        assert!(
+            stderr.contains(" | "),
+            "case `{name}` did not show the source line:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn invalid_function_declarations_are_rejected() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "missing main",
+            "fn helper() {}\n",
+            "error: program must define `fn main()`",
+        ),
+        (
+            "duplicate function",
+            "fn f() {}\nfn f() {}\nfn main() {}\n",
+            "error: function `f` is already defined",
+        ),
+        (
+            "main parameters",
+            "fn main(x: i32) {}\n",
+            "error: `main` must not take parameters",
+        ),
+        (
+            "main return type",
+            "fn main() -> i32 { return 1; }\n",
+            "error: `main` must not return a value",
+        ),
+        (
+            "duplicate parameter",
+            "fn f(x: i32, x: i32) {}\nfn main() {}\n",
+            "error: parameter `x` is already defined",
+        ),
+        (
+            "integer literal out of range",
+            "fn main() {\n    print(2147483648);\n}\n",
+            "error: integer literal `2147483648` is out of range for `i32`",
+        ),
+    ];
+
+    for (name, source, needle) in cases {
+        let dir = TempDir::new("declarations");
+        let path = dir.write("bad.apc", source);
+        let output = run_file(&path);
+        assert!(
+            !output.status.success(),
+            "case `{name}` unexpectedly succeeded"
+        );
+        let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            stderr.contains(needle),
+            "case `{name}`: missing {needle:?} in:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "case `{name}` panicked:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_input_reports_an_error_instead_of_crashing() {
+    let dir = TempDir::new("deep");
+    let depth = 400;
+    let mut source = String::from("fn main() {\n    print(");
+    source.push_str(&"(".repeat(depth));
+    source.push('1');
+    source.push_str(&")".repeat(depth));
+    source.push_str(");\n}\n");
+    let path = dir.write("deep.apc", &source);
+    let output = run_file(&path);
+    assert!(!output.status.success());
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        stderr.contains("error: program is nested too deeply"),
+        "unexpected stderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("panicked"));
+}

@@ -1,0 +1,13 @@
+fn show(value: i32) -> i32 {
+    print(value);
+    return value;
+}
+
+fn combine(a: i32, b: i32) -> i32 {
+    return a * 10 + b;
+}
+
+fn main() {
+    print(combine(show(1), show(2)));
+    print(show(3) + show(4));
+}
