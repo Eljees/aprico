@@ -6,11 +6,11 @@ Aprico is a small compiled programming language written in Rust. The compiler tu
 program.apc -> lexer -> parser -> type checker -> C code -> C compiler -> native program
 ```
 
-The long-term idea is a language that lets you work close to the hardware, but makes you say so explicitly. v0.1 is the first small milestone: a working compiler for integers, booleans, functions, and basic control flow.
+The long-term idea is a language that lets you work close to the hardware, but makes you say so explicitly. v0.1 built the core compiler for integers, booleans, functions, and basic control flow; v0.2.0 adds `--emit-c` for inspecting the generated C.
 
 ## Status
 
-`v0.1.0`. Both target programs print the expected output:
+`v0.2.0`. Both target programs print the expected output:
 
 ```text
 aprico run examples/fizzbuzz.apc
@@ -55,13 +55,15 @@ cargo run -- run examples/fib.apc
 
 The `--` separates Cargo's arguments from Aprico's. You can also install the binary with `cargo install --path .` and then run `aprico run examples/fizzbuzz.apc` directly.
 
-To keep the generated C, add `--emit-c`. It is saved next to the source, replacing an earlier file of that name, and the path is printed before the program runs:
+To keep the generated C, add `--emit-c`. It is saved next to the source, replacing an earlier file of that name, and the saved path is printed before the program runs:
 
 ```text
-aprico run --emit-c examples/seven.apc
+$ aprico run --emit-c examples/seven.apc
+saved examples/seven.c
+7
 ```
 
-This writes `examples/seven.c`.
+This writes `examples/seven.c`. Without `--emit-c`, generated C stays in a temporary directory and is removed after the run. Because the saved file uses the `.c` extension, `--emit-c` refuses to overwrite a source file that already ends in `.c`.
 
 To build a native binary without running it:
 
@@ -72,7 +74,7 @@ aprico build examples/seven.apc -o seven
 
 Without `-o`, the output is written in the current directory as `<source-name>` on Unix and `<source-name>.exe` on Windows.
 
-## The v0.1 language
+## The Aprico language
 
 ### Functions and `main`
 
@@ -106,7 +108,7 @@ Without `-o`, the output is written in the current directory as `<source-name>` 
 - Booleans print as `true` or `false`.
 - Text literals print verbatim. Escapes are `\\`, `\"`, `\n`, `\r`, and `\t`.
 - Every `print` adds a newline.
-- Text is allowed only inside `print(...)`; there are no string variables in v0.1.
+- Text is allowed only inside `print(...)`; there are no string variables yet.
 
 ### Evaluation order and generated C
 
@@ -143,7 +145,7 @@ Type errors name both what was expected and what was found, such as assigning to
 
 ## Known limits
 
-- Not in v0.1: pointers, arrays, string variables, structs, `for` loops, `unsafe`, inline assembly, and self-hosting.
+- Not implemented yet: pointers, arrays, string variables, structs, `for` loops, `unsafe`, inline assembly, and self-hosting.
 - Integer overflow: the generated C is compiled with `-fwrapv` so GCC and Clang wrap `i32` arithmetic instead of treating signed overflow as undefined. The generated C should not be compiled without that flag or an equivalent one.
 - Division and remainder by zero are not checked. `i32::MIN / -1` is not special-cased either.
 - Text literals exist only as arguments to `print`.
@@ -151,7 +153,7 @@ Type errors name both what was expected and what was found, such as assigning to
 
 ## What comes next
 
-v0.2 ideas are collected in [`IDEAS.md`](IDEAS.md): pointers, arrays, string variables, structs, `for` loops, `unsafe`, and more.
+Ideas for future releases are collected in [`IDEAS.md`](IDEAS.md): pointers, arrays, string variables, structs, `for` loops, `unsafe`, and more.
 
 ## Development
 
@@ -159,7 +161,7 @@ v0.2 ideas are collected in [`IDEAS.md`](IDEAS.md): pointers, arrays, string var
 cargo test
 ```
 
-The integration tests in [`tests/cli.rs`](tests/cli.rs) compile and run every example, compare its output with the matching `.out` file, exercise extra language features, check that `build` works, and verify that invalid programs produce useful diagnostics. The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --locked` on every push and pull request.
+The integration tests in [`tests/cli.rs`](tests/cli.rs) compile and run every example, compare its output with the matching `.out` file, exercise extra language features, check that `build` and `run --emit-c` work, and verify that invalid programs produce useful diagnostics. The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --locked` on every push and pull request.
 
 Source layout:
 
@@ -182,4 +184,4 @@ Aprico is licensed under either of
 
 at your option. The package metadata records this as `MIT OR Apache-2.0`.
 
-Programs you write in Aprico are your own work and are yours to license however you choose; the compiler's license does not apply to them. There is no `runtime/` directory in v0.1.
+Programs you write in Aprico are your own work and are yours to license however you choose; the compiler's license does not apply to them. There is no `runtime/` directory yet.

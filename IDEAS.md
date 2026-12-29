@@ -1,6 +1,6 @@
-# Ideas for v0.2 and beyond
+# Ideas for future releases
 
-These are deliberately left out of v0.1.
+These are deliberately left out of v0.2.0.
 
 ## Language
 
@@ -18,7 +18,7 @@ These are deliberately left out of v0.1.
 
 - Report several diagnostics in one run instead of stopping at the first error.
 - `aprico check` to type-check without invoking a C compiler.
-- `aprico emit-c` to print the generated C.
+- A way to print generated C to stdout, for example `aprico emit-c file.apc` (different from `aprico run --emit-c`, which saves it to a file).
 - A formatter and a language server.
 - Colored diagnostics with labeled spans.
 - Better C compiler discovery and a `--cc` flag.
