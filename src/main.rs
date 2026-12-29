@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "Usage:
-  aprico run <file.apc>
+  aprico run [--emit-c] <file.apc>
   aprico build <file.apc> [-o <output>]
   aprico --version
 ";
@@ -35,11 +35,13 @@ fn real_main() -> i32 {
             0
         }
         "run" => {
-            if args.len() != 2 {
+            let (flags, files): (Vec<_>, Vec<_>) =
+                args[1..].iter().partition(|arg| *arg == "--emit-c");
+            let [file] = files[..] else {
                 eprintln!("error: `run` takes exactly one source file\n\n{USAGE}");
                 return 2;
-            }
-            command_run(Path::new(&args[1]))
+            };
+            command_run(Path::new(file), !flags.is_empty())
         }
         "build" => command_build(&args[1..]),
         other => {
@@ -49,11 +51,23 @@ fn real_main() -> i32 {
     }
 }
 
-fn command_run(file: &Path) -> i32 {
+fn command_run(file: &Path, emit_c: bool) -> i32 {
     let c_source = match load_and_compile(file) {
         Ok(source) => source,
         Err(code) => return code,
     };
+    if emit_c {
+        let saved = file.with_extension("c");
+        if saved == file {
+            eprintln!("error: `--emit-c` would overwrite the source file");
+            return 1;
+        }
+        if let Err(error) = fs::write(&saved, &c_source) {
+            eprintln!("error: could not write `{}`: {error}", saved.display());
+            return 1;
+        }
+        println!("saved {}", saved.display());
+    }
     let compiler = match find_c_compiler() {
         Ok(compiler) => compiler,
         Err(message) => {
