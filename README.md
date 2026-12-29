@@ -6,11 +6,11 @@ Aprico is a small compiled programming language written in Rust. The compiler tu
 program.apc -> lexer -> parser -> type checker -> C code -> C compiler -> native program
 ```
 
-The long-term idea is a language that lets you work close to the hardware, but makes you say so explicitly. v0.1 built the core compiler for integers, booleans, functions, and basic control flow; v0.2.0 adds `--emit-c` for inspecting the generated C.
+The long-term idea is a language that lets you work close to the hardware, but makes you say so explicitly. v0.1 built the core compiler for integers, booleans, functions, and basic control flow; v0.2.0 added `--emit-c` for inspecting the generated C; v0.3.0 adds `aprico check`, compiler selection with `--cc`, top-level `const` declarations, hex and binary literals, numeric separators, block comments, and a hardened test and CI setup.
 
 ## Status
 
-`v0.2.0`. Both target programs print the expected output:
+`v0.3.0`. Both target programs print the expected output:
 
 ```text
 aprico run examples/fizzbuzz.apc
@@ -37,8 +37,8 @@ This prints `832040`. The complete FizzBuzz target lives in [`examples/fizzbuzz.
 ## Requirements
 
 - A Rust toolchain with Cargo (this repository uses the 2024 edition).
-- A C compiler: `gcc` or `clang`. On Windows, an MSYS2 `gcc` works.
-- The driver uses `CC` if it is set. Otherwise it searches for a compiler (`gcc`, `clang`, `cc` on Windows; `cc`, `gcc`, `clang` elsewhere).
+- A C compiler: `gcc` or `clang` for `aprico run` and `aprico build`. On Windows, an MSYS2 `gcc` works. `aprico check` does not need a C compiler.
+- The driver uses `--cc <path>` if given, then `CC` if it is set, and otherwise searches for a compiler (`gcc`, `clang`, `cc` on Windows; `cc`, `gcc`, `clang` elsewhere).
 
 The driver invokes the C compiler with `-std=c11 -O2 -fwrapv`.
 
@@ -65,6 +65,13 @@ saved examples/seven.c
 
 This writes `examples/seven.c`. Without `--emit-c`, generated C stays in a temporary directory and is removed after the run. Because the saved file uses the `.c` extension, `--emit-c` refuses to overwrite a source file that already ends in `.c`.
 
+`run` and `build` accept `--cc <path>` to choose the C compiler for that command, overriding the `CC` environment variable:
+
+```text
+aprico run --cc clang examples/seven.apc
+aprico build --cc gcc examples/seven.apc -o seven
+```
+
 To build a native binary without running it:
 
 ```text
@@ -73,6 +80,14 @@ aprico build examples/seven.apc -o seven
 ```
 
 Without `-o`, the output is written in the current directory as `<source-name>` on Unix and `<source-name>.exe` on Windows.
+
+To type-check a program without compiling or running it:
+
+```text
+aprico check examples/seven.apc
+```
+
+`aprico check` runs the lexer, parser, and type checker only. It prints nothing on success and exits with a diagnostic on failure, and it works even when no C compiler is available.
 
 ## The Aprico language
 
@@ -91,14 +106,28 @@ Without `-o`, the output is written in the current directory as `<source-name>` 
 - Local types can be inferred from the initializer or written explicitly: `let x: i32 = 1;`, `var ready = false;`.
 - A name must be defined before it is used. A block has its own scope, and an inner block may shadow an outer binding. Redeclaring a name in the same scope is an error.
 
+### Constants
+
+Top-level `const` declarations define compile-time constants:
+
+```aprico
+const LIMIT: i32 = 100;
+const READY = true;
+```
+
+- The type annotation is optional, as with `let`.
+- A constant initializer may use literals, unary and binary operators, and constants declared earlier in the file. Function calls and later constants are not allowed.
+- Constants are evaluated by the compiler and substituted where they are used. They have no runtime storage and cannot be assigned to.
+- Constants and functions share a top-level namespace. Local bindings may shadow a constant.
+
 ### Expressions and statements
 
-- Literals: decimal integers that fit in `i32`, `true` and `false`.
+- Literals: decimal, hexadecimal (`0xff`), and binary (`0b1010`) integers that fit in `i32`, with `_` allowed between digits (`1_000_000`, `0xff_ff`), `true`, and `false`.
 - Operators: unary `-` and `!`; `*`, `/`, `%`; `+`, `-`; `==`, `!=`, `<`, `<=`, `>`, `>=`. Arithmetic and ordering require `i32`; `==` and `!=` compare two values of the same type, including two booleans.
 - Parentheses group expressions. There are no `&&` or `||` operators yet; use separate conditions or nested `if` statements.
 - Statements: `let`, `var`, assignment, `if` / `else if` / `else`, `while`, `return`, `print`, and function call statements. Simple statements end with `;`.
 - Conditions must be `bool`. Function calls may be used as statements; other expressions cannot stand alone as statements.
-- Line comments start with `//` and run to the end of the line.
+- Line comments start with `//` and run to the end of the line. Block comments start with `/*` and end at the first `*/`; they do not nest and may span lines.
 
 ### Printing
 
@@ -114,6 +143,7 @@ Without `-o`, the output is written in the current directory as `<source-name>` 
 
 - Function arguments are evaluated left to right and stored in temporaries before the call, so the result does not depend on the C compiler's argument evaluation order.
 - Calls nested in other expressions are also spilled to temporaries so their side effects happen left to right.
+- Top-level constants are evaluated at compile time and substituted as literals in the generated C; they produce no runtime declarations.
 - Generated C declares all functions first. User functions are emitted as `ap_<name>` (for example `ap_fib`), and `main` stays the C entry point.
 
 ## Examples
@@ -147,7 +177,9 @@ Type errors name both what was expected and what was found, such as assigning to
 
 - Not implemented yet: pointers, arrays, string variables, structs, `for` loops, `unsafe`, inline assembly, and self-hosting.
 - Integer overflow: the generated C is compiled with `-fwrapv` so GCC and Clang wrap `i32` arithmetic instead of treating signed overflow as undefined. The generated C should not be compiled without that flag or an equivalent one.
-- Division and remainder by zero are not checked. `i32::MIN / -1` is not special-cased either.
+- Division and remainder by zero are not checked. `i32::MIN / -1` is not special-cased either. Division or remainder by zero inside a `const` initializer is reported as a compile error.
+- `const` declarations are top-level only, and their initializers cannot call functions or read global state.
+- Block comments do not nest.
 - Text literals exist only as arguments to `print`.
 - Programs are limited to moderate nesting depth; deeply nested input is rejected with a diagnostic instead of overflowing the compiler stack.
 
@@ -159,21 +191,25 @@ Ideas for future releases are collected in [`IDEAS.md`](IDEAS.md): pointers, arr
 
 ```text
 cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
 ```
 
-The integration tests in [`tests/cli.rs`](tests/cli.rs) compile and run every example, compare its output with the matching `.out` file, exercise extra language features, check that `build` and `run --emit-c` work, and verify that invalid programs produce useful diagnostics. The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `cargo test --locked` on every push and pull request.
+The integration tests in [`tests/cli.rs`](tests/cli.rs) compile and run every example, compare its output with the matching `.out` file, exercise extra language features, check that `check`, `build`, `run --emit-c`, and `--cc` work, and verify that invalid programs produce useful diagnostics. [`tests/compiler.rs`](tests/compiler.rs) covers lexer, parser, checker, and codegen behavior, compares generated C and diagnostic text against fixtures in [`tests/golden/`](tests/golden/), compiles generated C with `-Wall -Wextra -Werror`, and checks that deterministic random and truncated inputs never panic.
+
+The GitHub Actions workflow in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs formatting, Clippy, and `cargo test --locked` on Linux, macOS, and Windows for every push and pull request. The release workflow in [`.github/workflows/release.yml`](.github/workflows/release.yml) builds binaries for `v*` tags and attaches them to the GitHub Release. Release notes live in [`CHANGELOG.md`](CHANGELOG.md).
 
 Source layout:
 
 - `src/lexer.rs`: turns text into tokens with line and column spans
 - `src/ast.rs`: syntax tree types
 - `src/parser.rs`: recursive descent with Pratt expression parsing
-- `src/checker.rs`: name resolution, type checking, mutability, and return-path checks
+- `src/checker.rs`: name resolution, type checking, constant evaluation, mutability, and return-path checks
 - `src/codegen.rs`: C output
 - `src/diagnostics.rs`: diagnostic formatting
 - `src/main.rs`: the `aprico` command-line driver
 - `examples/`: sample programs and expected outputs
-- `tests/`: end-to-end tests
+- `tests/`: end-to-end, compiler, golden, and warning-clean tests
 
 ## License
 
@@ -183,5 +219,7 @@ Aprico is licensed under either of
 - Apache License, Version 2.0 (see [`LICENSE-APACHE`](LICENSE-APACHE))
 
 at your option. The package metadata records this as `MIT OR Apache-2.0`.
+
+Copyright (c) 2026 Aro Fialofana Rasamoela. The year is the year of first publication and does not need to be updated every year.
 
 Programs you write in Aprico are your own work and are yours to license however you choose; the compiler's license does not apply to them. There is no `runtime/` directory yet.

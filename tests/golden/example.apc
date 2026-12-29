@@ -1,0 +1,11 @@
+const OFFSET = 2;
+
+fn add(a: i32, b: i32) -> i32 {
+    return a + b + OFFSET;
+}
+
+fn main() {
+    let result = add(1, 2);
+    print(result);
+    print(true);
+}

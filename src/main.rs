@@ -1,4 +1,4 @@
-use aprico::compile_to_c;
+use aprico::{check_source, compile_to_c};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "Usage:
-  aprico run [--emit-c] <file.apc>
-  aprico build <file.apc> [-o <output>]
+  aprico run [--emit-c] [--cc <compiler>] <file.apc>
+  aprico build [--cc <compiler>] <file.apc> [-o <output>]
+  aprico check <file.apc>
   aprico --version
 ";
 
@@ -34,16 +35,9 @@ fn real_main() -> i32 {
             println!("aprico {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        "run" => {
-            let (flags, files): (Vec<_>, Vec<_>) =
-                args[1..].iter().partition(|arg| *arg == "--emit-c");
-            let [file] = files[..] else {
-                eprintln!("error: `run` takes exactly one source file\n\n{USAGE}");
-                return 2;
-            };
-            command_run(Path::new(file), !flags.is_empty())
-        }
+        "run" => command_run_args(&args[1..]),
         "build" => command_build(&args[1..]),
+        "check" => command_check_args(&args[1..]),
         other => {
             eprintln!("error: unknown command `{other}`\n\n{USAGE}");
             2
@@ -51,7 +45,58 @@ fn real_main() -> i32 {
     }
 }
 
-fn command_run(file: &Path, emit_c: bool) -> i32 {
+fn command_run_args(args: &[OsString]) -> i32 {
+    let mut emit_c = false;
+    let mut compiler: Option<OsString> = None;
+    let mut file: Option<&Path> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--emit-c" {
+            if emit_c {
+                eprintln!("error: `--emit-c` was given more than once\n\n{USAGE}");
+                return 2;
+            }
+            emit_c = true;
+            index += 1;
+        } else if arg == "--cc" {
+            let Some(value) = args.get(index + 1) else {
+                eprintln!("error: `--cc` requires a compiler path\n\n{USAGE}");
+                return 2;
+            };
+            if compiler.is_some() {
+                eprintln!("error: `--cc` was given more than once\n\n{USAGE}");
+                return 2;
+            }
+            if value.is_empty() {
+                eprintln!("error: `--cc` requires a non-empty compiler path\n\n{USAGE}");
+                return 2;
+            }
+            compiler = Some(value.clone());
+            index += 2;
+        } else if is_option(arg) {
+            eprintln!(
+                "error: unknown option `{}`\n\n{USAGE}",
+                arg.to_string_lossy()
+            );
+            return 2;
+        } else if file.is_none() {
+            file = Some(Path::new(arg));
+            index += 1;
+        } else {
+            eprintln!("error: `run` takes exactly one source file\n\n{USAGE}");
+            return 2;
+        }
+    }
+
+    let Some(file) = file else {
+        eprintln!("error: `run` takes exactly one source file\n\n{USAGE}");
+        return 2;
+    };
+    command_run(file, emit_c, compiler)
+}
+
+fn command_run(file: &Path, emit_c: bool, compiler: Option<OsString>) -> i32 {
     let c_source = match load_and_compile(file) {
         Ok(source) => source,
         Err(code) => return code,
@@ -68,7 +113,7 @@ fn command_run(file: &Path, emit_c: bool) -> i32 {
         }
         println!("saved {}", saved.display());
     }
-    let compiler = match find_c_compiler() {
+    let compiler = match find_c_compiler(compiler) {
         Ok(compiler) => compiler,
         Err(message) => {
             eprintln!("error: {message}");
@@ -106,6 +151,7 @@ fn command_run(file: &Path, emit_c: bool) -> i32 {
 fn command_build(args: &[OsString]) -> i32 {
     let mut file: Option<PathBuf> = None;
     let mut output: Option<PathBuf> = None;
+    let mut compiler: Option<OsString> = None;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
@@ -120,7 +166,22 @@ fn command_build(args: &[OsString]) -> i32 {
             }
             output = Some(PathBuf::from(value));
             index += 2;
-        } else if arg.to_string_lossy().starts_with('-') {
+        } else if arg == "--cc" {
+            let Some(value) = args.get(index + 1) else {
+                eprintln!("error: `--cc` requires a compiler path\n\n{USAGE}");
+                return 2;
+            };
+            if compiler.is_some() {
+                eprintln!("error: `--cc` was given more than once\n\n{USAGE}");
+                return 2;
+            }
+            if value.is_empty() {
+                eprintln!("error: `--cc` requires a non-empty compiler path\n\n{USAGE}");
+                return 2;
+            }
+            compiler = Some(value.clone());
+            index += 2;
+        } else if is_option(arg) {
             eprintln!(
                 "error: unknown option `{}`\n\n{USAGE}",
                 arg.to_string_lossy()
@@ -157,7 +218,7 @@ fn command_build(args: &[OsString]) -> i32 {
         Ok(source) => source,
         Err(code) => return code,
     };
-    let compiler = match find_c_compiler() {
+    let compiler = match find_c_compiler(compiler) {
         Ok(compiler) => compiler,
         Err(message) => {
             eprintln!("error: {message}");
@@ -184,11 +245,56 @@ fn command_build(args: &[OsString]) -> i32 {
     0
 }
 
-fn load_and_compile(file: &Path) -> Result<String, i32> {
-    let source = fs::read_to_string(file).map_err(|error| {
+fn command_check_args(args: &[OsString]) -> i32 {
+    let mut file: Option<&Path> = None;
+    for arg in args {
+        if is_option(arg) {
+            eprintln!(
+                "error: unknown option `{}`\n\n{USAGE}",
+                arg.to_string_lossy()
+            );
+            return 2;
+        }
+        if file.is_some() {
+            eprintln!("error: `check` takes exactly one source file\n\n{USAGE}");
+            return 2;
+        }
+        file = Some(Path::new(arg));
+    }
+
+    let Some(file) = file else {
+        eprintln!("error: `check` needs a source file\n\n{USAGE}");
+        return 2;
+    };
+    let source = match read_source(file) {
+        Ok(source) => source,
+        Err(code) => return code,
+    };
+    match check_source(&source) {
+        Ok(()) => 0,
+        Err(diagnostic) => {
+            eprint!(
+                "{}",
+                diagnostic.render(&file.display().to_string(), &source)
+            );
+            1
+        }
+    }
+}
+
+fn is_option(arg: &OsStr) -> bool {
+    arg.to_string_lossy().starts_with('-')
+}
+
+fn read_source(file: &Path) -> Result<String, i32> {
+    fs::read_to_string(file).map_err(|error| {
         eprintln!("error: could not read `{}`: {error}", file.display());
         1
-    })?;
+    })
+}
+
+fn load_and_compile(file: &Path) -> Result<String, i32> {
+    let source = read_source(file)?;
     compile_to_c(&source).map_err(|diagnostic| {
         eprint!(
             "{}",
@@ -198,7 +304,10 @@ fn load_and_compile(file: &Path) -> Result<String, i32> {
     })
 }
 
-fn find_c_compiler() -> Result<OsString, String> {
+fn find_c_compiler(explicit: Option<OsString>) -> Result<OsString, String> {
+    if let Some(cc) = explicit {
+        return Ok(cc);
+    }
     if let Some(cc) = env::var_os("CC")
         && !cc.is_empty()
     {
@@ -223,7 +332,7 @@ fn find_c_compiler() -> Result<OsString, String> {
         }
     }
     Err(
-        "could not find a C compiler; install gcc or clang, or set the CC environment variable"
+        "could not find a C compiler; use `--cc <compiler>`, install gcc or clang, or set the CC environment variable"
             .to_string(),
     )
 }

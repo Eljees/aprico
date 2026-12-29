@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, Block, ElseBranch, Expr, ExprKind, Function, PrintArg, Program, Stmt, StmtKind, Type,
-    UnaryOp,
+    BinOp, Block, ConstDecl, ElseBranch, Expr, ExprKind, Function, PrintArg, Program, Stmt,
+    StmtKind, Type, UnaryOp,
 };
 use crate::diagnostics::{Diagnostic, Span};
 use std::collections::HashMap;
@@ -18,6 +18,27 @@ struct Binding {
     mutable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstValue {
+    I32(i32),
+    Bool(bool),
+}
+
+impl ConstValue {
+    fn to_expr_kind(self) -> ExprKind {
+        match self {
+            ConstValue::I32(value) => ExprKind::Int(i64::from(value)),
+            ConstValue::Bool(value) => ExprKind::Bool(value),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConstBinding {
+    ty: Type,
+    value: ConstValue,
+}
+
 pub fn check(program: &mut Program) -> Result<(), Diagnostic> {
     let mut checker = Checker::new();
 
@@ -28,6 +49,16 @@ pub fn check(program: &mut Program) -> Result<(), Diagnostic> {
                 function.name.span,
             ));
         }
+        if program
+            .consts
+            .iter()
+            .any(|constant| constant.name.name == function.name.name)
+        {
+            return Err(Diagnostic::new(
+                format!("`{}` is already defined as a constant", function.name.name),
+                function.name.span,
+            ));
+        }
         checker.signatures.insert(
             function.name.name.clone(),
             Signature {
@@ -35,6 +66,10 @@ pub fn check(program: &mut Program) -> Result<(), Diagnostic> {
                 ret: function.ret,
             },
         );
+    }
+
+    for constant in &mut program.consts {
+        checker.check_const(constant)?;
     }
 
     let Some(main) = program
@@ -68,6 +103,7 @@ pub fn check(program: &mut Program) -> Result<(), Diagnostic> {
 
 struct Checker {
     signatures: HashMap<String, Signature>,
+    consts: HashMap<String, ConstBinding>,
     scopes: Vec<HashMap<String, Binding>>,
     next_id: usize,
     current_ret: Option<Type>,
@@ -78,11 +114,49 @@ impl Checker {
     fn new() -> Self {
         Self {
             signatures: HashMap::new(),
+            consts: HashMap::new(),
             scopes: Vec::new(),
             next_id: 1,
             current_ret: None,
             current_name: String::new(),
         }
+    }
+
+    fn check_const(&mut self, constant: &mut ConstDecl) -> Result<(), Diagnostic> {
+        if self.consts.contains_key(&constant.name.name) {
+            return Err(Diagnostic::new(
+                format!("constant `{}` is already defined", constant.name.name),
+                constant.name.span,
+            ));
+        }
+        if self.signatures.contains_key(&constant.name.name) {
+            return Err(Diagnostic::new(
+                format!("`{}` is already defined as a function", constant.name.name),
+                constant.name.span,
+            ));
+        }
+        if let Some(span) = first_call_span(&constant.init) {
+            return Err(Diagnostic::new(
+                "function calls are not allowed in constant initializers",
+                span,
+            ));
+        }
+
+        let init_ty = self.check_expr(&mut constant.init)?;
+        let ty = match constant.ty {
+            Some(declared) if declared != init_ty => {
+                return Err(Diagnostic::new(
+                    format!("type mismatch: expected `{declared}`, found `{init_ty}`"),
+                    constant.init.span,
+                ));
+            }
+            Some(declared) => declared,
+            None => init_ty,
+        };
+        let value = eval_const_expr(&constant.init)?;
+        self.consts
+            .insert(constant.name.name.clone(), ConstBinding { ty, value });
+        Ok(())
     }
 
     fn fresh_id(&mut self) -> usize {
@@ -203,6 +277,12 @@ impl Checker {
                 binding,
             } => {
                 let Some(existing) = self.lookup(&name.name) else {
+                    if self.consts.contains_key(&name.name) {
+                        return Err(Diagnostic::new(
+                            format!("cannot assign to constant `{}`", name.name),
+                            name.span,
+                        ));
+                    }
                     return Err(Diagnostic::new(
                         format!("unknown name `{}`", name.name),
                         name.span,
@@ -321,6 +401,26 @@ impl Checker {
             return Ok(ty);
         }
 
+        let variable_name = match &expr.kind {
+            ExprKind::Var { name, .. } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(name) = variable_name {
+            if let Some(found) = self.lookup(&name) {
+                if let ExprKind::Var { binding, .. } = &mut expr.kind {
+                    *binding = Some(found.id);
+                }
+                expr.ty = Some(found.ty);
+                return Ok(found.ty);
+            }
+            if let Some(constant) = self.consts.get(&name).copied() {
+                expr.kind = constant.value.to_expr_kind();
+                expr.ty = Some(constant.ty);
+                return Ok(constant.ty);
+            }
+            return Err(Diagnostic::new(format!("unknown name `{name}`"), expr.span));
+        }
+
         let ty = match &mut expr.kind {
             ExprKind::Int(value) => {
                 if *value > i64::from(i32::MAX) {
@@ -332,13 +432,7 @@ impl Checker {
                 Type::I32
             }
             ExprKind::Bool(_) => Type::Bool,
-            ExprKind::Var { name, binding } => {
-                let Some(found) = self.lookup(name) else {
-                    return Err(Diagnostic::new(format!("unknown name `{name}`"), expr.span));
-                };
-                *binding = Some(found.id);
-                found.ty
-            }
+            ExprKind::Var { .. } => unreachable!("variables are resolved above"),
             ExprKind::Unary { op, expr: operand } => {
                 let is_i32_min = matches!(op, UnaryOp::Neg)
                     && matches!(operand.kind, ExprKind::Int(value) if value == i64::from(i32::MAX) + 1);
@@ -487,6 +581,102 @@ impl Checker {
 
         expr.ty = signature.ret;
         Ok(signature.ret)
+    }
+}
+
+fn first_call_span(expr: &Expr) -> Option<Span> {
+    match &expr.kind {
+        ExprKind::Call { .. } => Some(expr.span),
+        ExprKind::Unary { expr, .. } => first_call_span(expr),
+        ExprKind::Binary { left, right, .. } => {
+            first_call_span(left).or_else(|| first_call_span(right))
+        }
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Var { .. } => None,
+    }
+}
+
+fn eval_const_expr(expr: &Expr) -> Result<ConstValue, Diagnostic> {
+    match &expr.kind {
+        ExprKind::Int(value) => {
+            let value = i32::try_from(*value).map_err(|_| {
+                Diagnostic::new(
+                    format!("integer literal `{value}` is out of range for `i32`"),
+                    expr.span,
+                )
+            })?;
+            Ok(ConstValue::I32(value))
+        }
+        ExprKind::Bool(value) => Ok(ConstValue::Bool(*value)),
+        ExprKind::Unary { op, expr: operand } => {
+            if matches!(op, UnaryOp::Neg)
+                && matches!(operand.kind, ExprKind::Int(value) if value == i64::from(i32::MAX) + 1)
+            {
+                return Ok(ConstValue::I32(i32::MIN));
+            }
+            let value = eval_const_expr(operand)?;
+            match (op, value) {
+                (UnaryOp::Neg, ConstValue::I32(value)) => Ok(ConstValue::I32(value.wrapping_neg())),
+                (UnaryOp::Not, ConstValue::Bool(value)) => Ok(ConstValue::Bool(!value)),
+                _ => Err(Diagnostic::new("invalid constant expression", expr.span)),
+            }
+        }
+        ExprKind::Binary { op, left, right } => {
+            let left = eval_const_expr(left)?;
+            let right = eval_const_expr(right)?;
+            eval_const_binary(*op, left, right, expr.span)
+        }
+        ExprKind::Var { .. } => Err(Diagnostic::new(
+            "constant initializer must only use literals and earlier constants",
+            expr.span,
+        )),
+        ExprKind::Call { .. } => Err(Diagnostic::new(
+            "function calls are not allowed in constant initializers",
+            expr.span,
+        )),
+    }
+}
+
+fn eval_const_binary(
+    op: BinOp,
+    left: ConstValue,
+    right: ConstValue,
+    span: Span,
+) -> Result<ConstValue, Diagnostic> {
+    match (op, left, right) {
+        (BinOp::Add, ConstValue::I32(a), ConstValue::I32(b)) => {
+            Ok(ConstValue::I32(a.wrapping_add(b)))
+        }
+        (BinOp::Sub, ConstValue::I32(a), ConstValue::I32(b)) => {
+            Ok(ConstValue::I32(a.wrapping_sub(b)))
+        }
+        (BinOp::Mul, ConstValue::I32(a), ConstValue::I32(b)) => {
+            Ok(ConstValue::I32(a.wrapping_mul(b)))
+        }
+        (BinOp::Div, ConstValue::I32(a), ConstValue::I32(b)) => {
+            if b == 0 {
+                return Err(Diagnostic::new(
+                    "division by zero in constant expression",
+                    span,
+                ));
+            }
+            Ok(ConstValue::I32(a.wrapping_div(b)))
+        }
+        (BinOp::Rem, ConstValue::I32(a), ConstValue::I32(b)) => {
+            if b == 0 {
+                return Err(Diagnostic::new(
+                    "remainder by zero in constant expression",
+                    span,
+                ));
+            }
+            Ok(ConstValue::I32(a.wrapping_rem(b)))
+        }
+        (BinOp::Lt, ConstValue::I32(a), ConstValue::I32(b)) => Ok(ConstValue::Bool(a < b)),
+        (BinOp::Le, ConstValue::I32(a), ConstValue::I32(b)) => Ok(ConstValue::Bool(a <= b)),
+        (BinOp::Gt, ConstValue::I32(a), ConstValue::I32(b)) => Ok(ConstValue::Bool(a > b)),
+        (BinOp::Ge, ConstValue::I32(a), ConstValue::I32(b)) => Ok(ConstValue::Bool(a >= b)),
+        (BinOp::Eq, a, b) => Ok(ConstValue::Bool(a == b)),
+        (BinOp::Ne, a, b) => Ok(ConstValue::Bool(a != b)),
+        _ => Err(Diagnostic::new("invalid constant expression", span)),
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, Block, ElseBranch, Expr, ExprKind, Function, Ident, Param, PrintArg, Program, Stmt,
-    StmtKind, Type, UnaryOp,
+    BinOp, Block, ConstDecl, ElseBranch, Expr, ExprKind, Function, Ident, Param, PrintArg, Program,
+    Stmt, StmtKind, Type, UnaryOp,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::{Token, TokenKind};
@@ -44,11 +44,38 @@ impl Parser {
     }
 
     fn parse_program(mut self) -> Result<Program, Diagnostic> {
+        let mut consts = Vec::new();
         let mut functions = Vec::new();
         while !self.at(&TokenKind::Eof) {
-            functions.push(self.parse_function()?);
+            if self.at(&TokenKind::Const) {
+                consts.push(self.parse_const()?);
+            } else if self.at(&TokenKind::Fn) {
+                functions.push(self.parse_function()?);
+            } else {
+                return Err(self.expected("`fn` or `const`"));
+            }
         }
-        Ok(Program { functions })
+        Ok(Program { consts, functions })
+    }
+
+    fn parse_const(&mut self) -> Result<ConstDecl, Diagnostic> {
+        let keyword = self.advance();
+        let name = self.expect_ident("a constant name")?;
+        let ty = if self.eat(&TokenKind::Colon).is_some() {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Assign, "`=`")?;
+        let init = self.parse_expr()?;
+        let semi = self.expect(&TokenKind::Semi, "`;`")?;
+        let span = keyword.span.merge(semi.span);
+        Ok(ConstDecl {
+            name,
+            ty,
+            init,
+            span,
+        })
     }
 
     fn parse_function(&mut self) -> Result<Function, Diagnostic> {

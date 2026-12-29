@@ -1,0 +1,5 @@
+error: type mismatch: expected `i32`, found `bool`
+ --> bad.apc:2:23
+  |
+2 |     let answer: i32 = true;
+  |                       ^^^^

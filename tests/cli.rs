@@ -41,6 +41,29 @@ fn examples_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples")
 }
 
+fn find_c_compiler() -> String {
+    if let Ok(cc) = env::var("CC")
+        && !cc.is_empty()
+    {
+        return cc;
+    }
+    let candidates: &[&str] = if cfg!(windows) {
+        &["gcc", "clang", "cc"]
+    } else {
+        &["cc", "gcc", "clang"]
+    };
+    for candidate in candidates {
+        let available = Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success());
+        if available {
+            return (*candidate).to_string();
+        }
+    }
+    panic!("no C compiler available for tests");
+}
+
 fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
@@ -275,6 +298,155 @@ fn run_emit_c_does_not_overwrite_the_source() {
         .expect("start aprico run --emit-c");
     assert!(!output.status.success());
     assert_eq!(fs::read_to_string(&source).expect("read source"), program);
+}
+
+#[test]
+fn check_validates_without_running_the_c_compiler() {
+    let dir = TempDir::new("check");
+    let good = dir.write("good.apc", "fn main() {\n    print(1 + 2);\n}\n");
+    let missing_cc = "aprico-missing-c-compiler-for-check";
+    let output = aprico()
+        .arg("check")
+        .arg(&good)
+        .env("CC", missing_cc)
+        .output()
+        .expect("start aprico check");
+    assert!(
+        output.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty(), "check wrote to stdout");
+    assert!(output.stderr.is_empty(), "check wrote to stderr");
+    assert!(!dir.path.join("good.c").exists());
+
+    let bad = dir.write("bad.apc", "fn main() {\n    let x: i32 = false;\n}\n");
+    let output = aprico()
+        .arg("check")
+        .arg(&bad)
+        .env("CC", missing_cc)
+        .output()
+        .expect("start aprico check");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    for needle in [
+        "error: type mismatch: expected `i32`, found `bool`",
+        "bad.apc:2:18",
+    ] {
+        assert!(stderr.contains(needle), "missing {needle:?} in:\n{stderr}");
+    }
+
+    let output = aprico()
+        .arg("check")
+        .output()
+        .expect("start aprico check without a file");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("`check` needs a source file"));
+}
+
+#[test]
+fn cc_flag_overrides_the_environment_and_reports_usage_errors() {
+    let compiler = find_c_compiler();
+    let dir = TempDir::new("cc-flag");
+    let source = dir.write("seven.apc", "fn main() {\n    print(7);\n}\n");
+    let missing_cc = "aprico-missing-c-compiler-for-cc";
+
+    let output = aprico()
+        .arg("run")
+        .arg("--cc")
+        .arg(&compiler)
+        .arg(&source)
+        .env("CC", missing_cc)
+        .output()
+        .expect("start aprico run --cc");
+    assert!(
+        output.status.success(),
+        "run --cc failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(normalize(&String::from_utf8_lossy(&output.stdout)), "7\n");
+
+    let built = dir.path.join(format!("seven{}", env::consts::EXE_SUFFIX));
+    let output = aprico()
+        .arg("build")
+        .arg("--cc")
+        .arg(&compiler)
+        .arg(&source)
+        .arg("-o")
+        .arg(&built)
+        .env("CC", missing_cc)
+        .output()
+        .expect("start aprico build --cc");
+    assert!(
+        output.status.success(),
+        "build --cc failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let run = Command::new(&built).output().expect("run built binary");
+    assert!(run.status.success());
+    assert_eq!(normalize(&String::from_utf8_lossy(&run.stdout)), "7\n");
+
+    for args in [["run", "--cc"], ["build", "--cc"]] {
+        let output = aprico()
+            .args(args)
+            .output()
+            .expect("start aprico with missing --cc value");
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("`--cc` requires a compiler path")
+        );
+    }
+
+    let output = aprico()
+        .arg("run")
+        .arg("--cc")
+        .arg("aprico-compiler-that-does-not-exist")
+        .arg(&source)
+        .output()
+        .expect("start aprico run with a missing compiler");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("could not run C compiler"),
+        "unexpected stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn constants_literals_and_block_comments_run_correctly() {
+    let dir = TempDir::new("modern-syntax");
+    let source = r#"/* leading block comment
+   spanning lines */
+const LIMIT: i32 = 0x10 + 0b1010;
+const BIG = 1_000_000;
+const ENABLED = LIMIT > 20;
+const MIN = -2147483648;
+const NEXT = LIMIT * 2 - 1;
+// line comment
+fn main() {
+    print(LIMIT);
+    print(BIG);
+    print(ENABLED);
+    print(MIN);
+    print(NEXT);
+    print(0b1010_0101);
+    print(0x7fff_ffff);
+    var x = 1_000;
+    x = x + 0b1_0; /* inline block comment */
+    print(x);
+    let LIMIT = 5;
+    print(LIMIT);
+}
+"#;
+    let path = dir.write("modern.apc", source);
+    let output = run_file(&path);
+    let stderr = normalize(&String::from_utf8_lossy(&output.stderr));
+    assert!(output.status.success(), "compilation failed:\n{stderr}");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "26\n1000000\ntrue\n-2147483648\n51\n165\n2147483647\n1002\n5\n"
+    );
 }
 
 #[test]
@@ -557,6 +729,58 @@ fn main() {
 "#,
             &["error: operator `<` expects `i32` operands, found `bool`"],
         ),
+        (
+            "constant type mismatch",
+            "const LIMIT: i32 = true;\nfn main() {\n}\n",
+            &[
+                "error: type mismatch: expected `i32`, found `bool`",
+                "bad.apc:1:",
+            ],
+        ),
+        (
+            "assignment to constant",
+            "const X = 1;\nfn main() {\n    X = 2;\n}\n",
+            &["error: cannot assign to constant `X`", "bad.apc:3:5"],
+        ),
+        (
+            "function call in constant",
+            "fn value() -> i32 {\n    return 1;\n}\nconst X = value();\nfn main() {}\n",
+            &[
+                "error: function calls are not allowed in constant initializers",
+                "bad.apc:4:11",
+            ],
+        ),
+        (
+            "constant used before declaration",
+            "const A = B;\nconst B = 1;\nfn main() {}\n",
+            &["error: unknown name `B`", "bad.apc:1:11"],
+        ),
+        (
+            "duplicate constant",
+            "const X = 1;\nconst X = 2;\nfn main() {}\n",
+            &["error: constant `X` is already defined"],
+        ),
+        (
+            "malformed hexadecimal literal",
+            "fn main() {\n    print(0xg);\n}\n",
+            &[
+                "error: invalid digit `g` in hexadecimal literal",
+                "bad.apc:2:11",
+            ],
+        ),
+        (
+            "malformed integer separator",
+            "fn main() {\n    print(1__0);\n}\n",
+            &[
+                "error: `_` must be between digits in an integer literal",
+                "bad.apc:2:11",
+            ],
+        ),
+        (
+            "unterminated block comment",
+            "fn main() {\n    /* never closed\n}\n",
+            &["error: unterminated block comment", "bad.apc:2:5"],
+        ),
     ];
 
     for (name, source, needles) in cases {
@@ -618,6 +842,16 @@ fn invalid_function_declarations_are_rejected() {
             "integer literal out of range",
             "fn main() {\n    print(2147483648);\n}\n",
             "error: integer literal `2147483648` is out of range for `i32`",
+        ),
+        (
+            "constant and function share a name",
+            "const f = 1;\nfn f() {}\nfn main() {}\n",
+            "error: `f` is already defined as a constant",
+        ),
+        (
+            "constant division by zero",
+            "const X = 1 / 0;\nfn main() {}\n",
+            "error: division by zero in constant expression",
         ),
     ];
 

@@ -35,52 +35,30 @@ struct Generator {
 
 impl Generator {
     fn signature(&self, function: &Function) -> String {
-        let is_main = function.name.name == "main";
-        let prefix = if is_main { "" } else { "static " };
-        let return_type = if is_main {
-            "int".to_string()
-        } else {
-            c_type(function.ret.unwrap_or(Type::I32), function.ret.is_some())
-        };
-        let params = if function.params.is_empty() {
-            "void".to_string()
-        } else {
-            function
-                .params
-                .iter()
-                .map(|param| format!("{} {}", c_type(param.ty, true), param_c_name(param)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let return_type = function_return_type(function);
+        let params = function_params(function);
         format!(
-            "{prefix}{return_type} {}({params})",
-            c_function_name(&function.name.name)
+            "{} {}({})",
+            return_type,
+            c_function_name(&function.name.name),
+            params
         )
     }
 
     fn emit_function(&mut self, function: &Function, out: &mut String) {
         let is_main = function.name.name == "main";
-        let prefix = if is_main { "" } else { "static " };
-        let return_type = if is_main {
-            "int".to_string()
-        } else {
-            c_type(function.ret.unwrap_or(Type::I32), function.ret.is_some())
-        };
-        let params = if function.params.is_empty() {
-            "void".to_string()
-        } else {
-            function
-                .params
-                .iter()
-                .map(|param| format!("{} {}", c_type(param.ty, true), param_c_name(param)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let return_type = function_return_type(function);
+        let params = function_params(function);
         let _ = writeln!(
             out,
-            "{prefix}{return_type} {}({params}) {{",
-            c_function_name(&function.name.name)
+            "{} {}({}) {{",
+            return_type,
+            c_function_name(&function.name.name),
+            params
         );
+        for param in &function.params {
+            let _ = writeln!(out, "    (void){};", param_c_name(param));
+        }
         self.emit_stmts(&function.body, out, 1, is_main);
         if is_main {
             out.push_str("    return 0;\n");
@@ -105,12 +83,9 @@ impl Generator {
             } => {
                 let value = self.emit_expr(init, out, indent);
                 let ty = init.ty.unwrap_or(Type::I32);
-                let _ = writeln!(
-                    out,
-                    "{pad}{} {} = {value};",
-                    c_type(ty, true),
-                    local_c_name(&name.name, binding.unwrap_or(0))
-                );
+                let c_name = local_c_name(&name.name, binding.unwrap_or(0));
+                let _ = writeln!(out, "{pad}{} {c_name} = {value};", c_type(ty, true));
+                let _ = writeln!(out, "{pad}(void){c_name};");
             }
             StmtKind::Assign {
                 name,
@@ -209,16 +184,28 @@ impl Generator {
 
     fn emit_expr(&mut self, expr: &Expr, out: &mut String, indent: usize) -> String {
         match &expr.kind {
+            ExprKind::Int(value) if *value == i64::from(i32::MIN) => {
+                "(-2147483647 - 1)".to_string()
+            }
             ExprKind::Int(value) => value.to_string(),
             ExprKind::Bool(value) => value.to_string(),
             ExprKind::Var { name, binding } => local_c_name(name, binding.unwrap_or(0)),
             ExprKind::Unary { op, expr: operand } => {
-                let value = self.emit_expr(operand, out, indent);
-                let symbol = match op {
-                    UnaryOp::Neg => "-",
-                    UnaryOp::Not => "!",
-                };
-                format!("({symbol}{value})")
+                if matches!(op, UnaryOp::Neg)
+                    && matches!(
+                        operand.kind,
+                        ExprKind::Int(value) if value == i64::from(i32::MAX) + 1
+                    )
+                {
+                    "(-2147483647 - 1)".to_string()
+                } else {
+                    let value = self.emit_expr(operand, out, indent);
+                    let symbol = match op {
+                        UnaryOp::Neg => "-",
+                        UnaryOp::Not => "!",
+                    };
+                    format!("({symbol}{value})")
+                }
             }
             ExprKind::Binary { op, left, right } => {
                 let left = self.emit_expr(left, out, indent);
@@ -264,6 +251,27 @@ impl Generator {
                 None
             }
         }
+    }
+}
+
+fn function_return_type(function: &Function) -> String {
+    if function.name.name == "main" {
+        "int".to_string()
+    } else {
+        c_type(function.ret.unwrap_or(Type::I32), function.ret.is_some())
+    }
+}
+
+fn function_params(function: &Function) -> String {
+    if function.params.is_empty() {
+        "void".to_string()
+    } else {
+        function
+            .params
+            .iter()
+            .map(|param| format!("{} {}", c_type(param.ty, true), param_c_name(param)))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 

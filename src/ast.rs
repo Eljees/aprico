@@ -30,7 +30,16 @@ pub struct Ident {
 
 #[derive(Debug, Clone)]
 pub struct Program {
+    pub consts: Vec<ConstDecl>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConstDecl {
+    pub name: Ident,
+    pub ty: Option<Type>,
+    pub init: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

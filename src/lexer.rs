@@ -3,6 +3,7 @@ use crate::diagnostics::{Diagnostic, Span};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenKind {
     Fn,
+    Const,
     Let,
     Var,
     If,
@@ -45,6 +46,7 @@ impl TokenKind {
     pub fn found(&self) -> String {
         match self {
             TokenKind::Fn => "`fn`".into(),
+            TokenKind::Const => "`const`".into(),
             TokenKind::Let => "`let`".into(),
             TokenKind::Var => "`var`".into(),
             TokenKind::If => "`if`".into(),
@@ -271,7 +273,41 @@ impl Lexer {
                 }
                 continue;
             }
+            if self.peek() == Some('/') && self.peek_next() == Some('*') {
+                self.block_comment()?;
+                continue;
+            }
             return Ok(());
+        }
+    }
+
+    fn block_comment(&mut self) -> Result<(), Diagnostic> {
+        let opening = Span::new(self.line, self.col, 2);
+        self.bump();
+        self.bump();
+        loop {
+            match self.peek() {
+                None => return Err(Diagnostic::new("unterminated block comment", opening)),
+                Some('*') if self.peek_next() == Some('/') => {
+                    self.bump();
+                    self.bump();
+                    return Ok(());
+                }
+                Some('\n') => {
+                    self.bump();
+                    self.line += 1;
+                    self.col = 1;
+                }
+                Some('\r') => {
+                    self.bump();
+                    if self.peek() == Some('\n') {
+                        self.bump();
+                    }
+                    self.line += 1;
+                    self.col = 1;
+                }
+                Some(_) => self.bump(),
+            }
         }
     }
 
@@ -287,6 +323,7 @@ impl Lexer {
         }
         match name.as_str() {
             "fn" => TokenKind::Fn,
+            "const" => TokenKind::Const,
             "let" => TokenKind::Let,
             "var" => TokenKind::Var,
             "if" => TokenKind::If,
@@ -302,20 +339,78 @@ impl Lexer {
         }
     }
 
-    fn integer(&mut self, span: Span) -> Result<TokenKind, Diagnostic> {
+    fn integer(&mut self, start: Span) -> Result<TokenKind, Diagnostic> {
+        let (radix, radix_name, prefix) = if self.peek() == Some('0') {
+            match self.peek_next() {
+                Some('x' | 'X') => {
+                    self.bump();
+                    self.bump();
+                    (16, "hexadecimal", Some("0x"))
+                }
+                Some('b' | 'B') => {
+                    self.bump();
+                    self.bump();
+                    (2, "binary", Some("0b"))
+                }
+                _ => (10, "decimal", None),
+            }
+        } else {
+            (10, "decimal", None)
+        };
+
         let mut digits = String::new();
+        let mut saw_digit = false;
+        let mut after_separator = false;
         while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                digits.push(c);
+            if c == '_' {
+                if !saw_digit || after_separator {
+                    return Err(Diagnostic::new(
+                        "`_` must be between digits in an integer literal",
+                        self.literal_span(start),
+                    ));
+                }
+                after_separator = true;
                 self.bump();
+            } else if c.is_digit(radix) {
+                digits.push(c);
+                saw_digit = true;
+                after_separator = false;
+                self.bump();
+            } else if radix != 10 && c.is_ascii_alphanumeric() {
+                return Err(Diagnostic::new(
+                    format!("invalid digit `{c}` in {radix_name} literal"),
+                    self.literal_span(start),
+                ));
             } else {
                 break;
             }
         }
-        match digits.parse::<i64>() {
-            Ok(value) => Ok(TokenKind::Int(value)),
-            Err(_) => Err(Diagnostic::new("integer literal is too large", span)),
+
+        if !saw_digit {
+            let message = match prefix {
+                Some(prefix) => format!("expected at least one digit after `{prefix}`"),
+                None => "expected an integer literal".to_string(),
+            };
+            return Err(Diagnostic::new(message, self.literal_span(start)));
         }
+        if after_separator {
+            return Err(Diagnostic::new(
+                "`_` must be between digits in an integer literal",
+                self.literal_span(start),
+            ));
+        }
+        match i64::from_str_radix(&digits, radix) {
+            Ok(value) => Ok(TokenKind::Int(value)),
+            Err(_) => Err(Diagnostic::new(
+                "integer literal is too large",
+                self.literal_span(start),
+            )),
+        }
+    }
+
+    fn literal_span(&self, start: Span) -> Span {
+        let width = self.col.saturating_sub(start.col).max(1);
+        Span::new(start.line, start.col, width)
     }
 
     fn string(&mut self, opening: Span) -> Result<TokenKind, Diagnostic> {
