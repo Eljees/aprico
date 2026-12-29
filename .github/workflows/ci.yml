@@ -24,10 +24,28 @@ jobs:
           msystem: UCRT64
           update: true
           install: mingw-w64-ucrt-x86_64-gcc
-      - name: Add GCC to PATH on Windows
+      - name: Check and test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Check and test (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Add-Content -Path $env:GITHUB_PATH -Value "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin"
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+        run: |
+          $msys2 = (Resolve-Path "${{ steps.msys2.outputs.msys2-location }}").Path
+          $gcc = Get-ChildItem -Path $msys2 -Filter gcc.exe -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          if (-not $gcc) {
+            throw "gcc.exe was not found under $msys2"
+          }
+          $env:CC = $gcc.FullName
+          $env:PATH = "$($gcc.DirectoryName);$env:PATH"
+          gcc --version
+          cargo fmt --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked
+          exit $LASTEXITCODE
